@@ -8,6 +8,12 @@
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <title>Next Up</title>
+  <meta name="description" content="The shout-it-out party guessing game. One phone face down, everyone else shouts clues. No accounts — just share a 4-letter room code.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Next Up — the shout-it-out party game">
+  <meta property="og:description" content="One phone face down, everyone else shouts clues. Join with a 4-letter room code.">
+  <meta property="og:image" content="icons/icon-512.png">
+  <meta name="twitter:card" content="summary_large_image">
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" href="icons/icon-192.png">
   <link rel="apple-touch-icon" href="icons/icon-192.png">
@@ -150,8 +156,8 @@
     <div class="room-code" id="lobby-code">----</div>
     <p class="hint">Friends join at <b id="lobby-url"></b></p>
 
-    <div class="qr-wrap">
-      <img id="qr-img" class="qr-img" alt="Scan to join">
+    <div class="qr-wrap" id="qr-wrap">
+      <img id="qr-img" class="qr-img" alt="Scan to join" referrerpolicy="no-referrer" loading="lazy">
       <p class="hint">📱 Scan to join instantly</p>
     </div>
 

@@ -41,7 +41,12 @@ let myAvatar = localStorage.getItem('nextup_avatar') || AVATARS[Math.floor(Math.
 const $ = (id) => document.getElementById(id);
 const show = (el) => el.classList.remove('hidden');
 const hide = (el) => el.classList.add('hidden');
-const esc = (s) => { const d = document.createElement('div'); d.textContent = s; return d.innerHTML; };
+// Escapes for BOTH text and attribute contexts. textContent→innerHTML alone leaves
+// quotes intact, which is fine inside an element but breaks out of an attribute —
+// and names, avatars and player ids all arrive from other people's devices.
+const esc = (s) => String(s ?? '')
+  .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+  .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 
 const SCREENS = ['screen-home', 'screen-lobby', 'screen-intro', 'screen-play', 'screen-unmask', 'screen-summary', 'screen-gameover'];
 function showScreen(id) {
@@ -317,6 +322,10 @@ function buildRoundWords(usedWords) {
   return [...fresh, ...recycled].slice(0, 50);
 }
 
+// How many past words a new room inherits. The device remembers far more (below);
+// this is only what gets uploaded into the shared document.
+const SHARED_USED_WORDS = 600;
+
 // Words this device has seen used, remembered across games AND rooms, so a new
 // room on the same night doesn't repeat questions. Capped to the most recent 1500.
 function rememberUsedWords(words) {
@@ -353,27 +362,55 @@ function makeRound(guesserId, scorerId, words, imposterId = null) {
 }
 
 // ---------------------------------------------------------------- create / join
+// There are only 928 four-letter room codes, and a room is only deleted when the host
+// happens to be the last person to tap "leave" — most parties just close the tab. So
+// abandoned rooms pile up and codes really do run out. Two defences: every room
+// carries an expiry (a Firestore TTL policy on `rooms.expiresAt` reaps them server
+// side), and a code whose room is past that expiry is treated as free to reuse. A
+// room that is still live is never clobbered.
+const ROOM_TTL_MS = 12 * 60 * 60 * 1000; // 12h — far longer than any game night
+
+function roomIsStale(data) {
+  if (!data) return true;
+  const expires = typeof data.expiresAt?.toMillis === 'function'
+    ? data.expiresAt.toMillis()
+    : (data.createdAt || 0) + ROOM_TTL_MS; // rooms created before expiry existed
+  return Date.now() > expires;
+}
+
 async function createRoom() {
   const name = myName();
   if (!name) return toast('Enter your name first!');
   localStorage.setItem('nextup_name', name);
   $('btn-create').disabled = true;
   try {
-    let code, ref;
-    for (let i = 0; i < 5; i++) {
-      code = makeCode();
-      ref = doc(db, 'rooms', code);
+    let code = null;
+    let lookupFailed = false;
+    for (let i = 0; i < 12; i++) {
+      const candidate = makeCode();
       try {
-        const snap = await withTimeout(getDoc(ref), 4000);
-        if (!snap.exists()) break; // code is free
-      } catch { break; } // lookup hung — accept the code (collision odds ~1 in 280k)
+        const snap = await withTimeout(getDoc(doc(db, 'rooms', candidate)), 4000);
+        if (!snap.exists() || roomIsStale(snap.data())) { code = candidate; break; }
+      } catch {
+        // Lookup hung on a flaky connection. Take the code rather than stall the
+        // party; the odds of landing on a live room are low and the alternative
+        // is not being able to start at all.
+        code = candidate;
+        lookupFailed = true;
+        break;
+      }
     }
+    if (!code) {
+      return toast('Every room code is busy right now — try again in a minute!');
+    }
+    if (lookupFailed) console.warn('room code taken without verification');
 
     // Fire the write and enter immediately — never wait on a server ack that a
     // flaky phone connection might swallow. The live listener confirms it.
-    setDoc(ref, {
+    setDoc(doc(db, 'rooms', code), {
       code,
       createdAt: Date.now(),
+      expiresAt: new Date(Date.now() + ROOM_TTL_MS),
       hostId: playerId,
       state: 'lobby',
       settings: {
@@ -382,7 +419,10 @@ async function createRoom() {
       },
       players: { [playerId]: { name, avatar: myAvatar, score: 0, joinedAt: Date.now() } },
       upQueue: [],
-      usedWords: recallUsedWords(), // no repeats even in a brand-new room
+      // No repeats even in a brand-new room. Capped well below the local history:
+      // Firestore re-sends the whole document to every phone on every change, so a
+      // long word list is paid for over and over.
+      usedWords: recallUsedWords().slice(-SHARED_USED_WORDS),
       customWords: parseCustomWords(localStorage.getItem('nextup_customwords') || ''),
       history: [],
       round: null,
@@ -408,6 +448,9 @@ async function joinRoom() {
       const snap = await withTimeout(getDoc(ref), 6000);
       if (!snap.exists()) return toast(`Room ${code} not found.`);
       data = snap.data();
+      // An abandoned room past its expiry is treated as gone rather than dropping
+      // someone into last week's finished game.
+      if (roomIsStale(data)) return toast(`Room ${code} has expired — ask for a new code.`);
     } catch {
       // lookup hung (flaky phone connection) — join optimistically; if the room
       // doesn't exist the live listener will bounce us back with a message
@@ -467,22 +510,34 @@ function toLocal(serverMs) { return serverMs - (clockOffset || 0); }
 // ---------------------------------------------------------------- liveness
 // Phones dim, lock, background the browser, or drop wifi mid-game — any of which can
 // silently wedge the live Firestore stream and freeze that phone on a stale round.
-// One device heartbeats the room every few seconds, which means every healthy phone
-// MUST receive a server-sent snapshot on that cadence. Going quiet is therefore proof
-// that this phone's stream is broken, and it repairs itself.
-// Heartbeat every ~4s, so a phone that has heard nothing for 11s has missed nearly
-// three in a row — that is a broken stream, not a quiet room.
+// One device heartbeats every few seconds, which means every healthy phone MUST
+// receive a server-sent snapshot on that cadence. Going quiet is therefore proof that
+// this phone's stream is broken, and it repairs itself.
+//
+// The heartbeat lives in its OWN tiny document, never in the room. Firestore has no
+// field-level deltas: every listener is sent the whole document on any change, so
+// heartbeating the room would re-broadcast the entire game state (word list, used
+// words, results — tens of KB) to every phone every few seconds. In its own doc a
+// heartbeat costs about a hundred bytes.
 const PULSE_MS = 4000;
 const HEALTH_MS = 2000;
 const STALE_RESUB_MS = 11000;
 const STALE_PULL_MS = 17000;
 const STALE_RESET_MS = 26000;
+const TAKEOVER_MS = 12000;
+let pulseRef = null;
+let unsubPulse = null;
+// 'doc' = dedicated pulses/{code} document (cheap, preferred). Falls back to 'room'
+// if that collection isn't writable — i.e. firestore.rules hasn't been deployed yet.
+// The game must never depend on a rules change having landed first.
+let pulseMode = 'doc';
 let lastFreshAt = 0;      // last snapshot that came from the SERVER (not the cache)
 let lastResubAt = 0;
 let lastPullAt = 0;
 let lastPulseWrite = 0;
 let lastPulseServerMs = 0;
 let lastPulseSeenAt = 0;
+let lastPulseBy = null;
 let healthInterval = null;
 let pulling = false;
 let resetting = false;
@@ -494,20 +549,50 @@ function setConnBadge(bad) {
   if (el) (bad ? show : hide)(el);
 }
 
+// Every listener rides the same Firestore connection, so a delivery on either stream
+// proves the whole transport is alive.
+function markFresh() { lastFreshAt = Date.now(); }
+
 // Take whatever a snapshot or a direct server read gave us and drive the app from it.
 function applyRoom(data, fresh) {
-  if (fresh) lastFreshAt = Date.now();
-  const pulseMs = typeof data.pulseAt?.toMillis === 'function' ? data.pulseAt.toMillis() : 0;
-  // Only a *newly arrived* heartbeat is a usable clock sample. Re-reading an old
-  // pulseAt off some other update would look like a hugely delayed one and pollute
-  // the measurement.
-  if (pulseMs > lastPulseServerMs) {
-    lastPulseServerMs = pulseMs;
-    lastPulseSeenAt = Date.now();
-    if (fresh) noteServerTime(pulseMs);
-  }
+  if (fresh) markFresh();
   room = data;
+  // Only present in the fallback mode below, but always honoured if it shows up.
+  if (data.pulseAt) applyPulse({ at: data.pulseAt, by: data.pulseBy }, fresh);
   render();
+}
+
+function applyPulse(data, fresh) {
+  if (fresh) markFresh();
+  const ms = typeof data?.at?.toMillis === 'function' ? data.at.toMillis() : 0;
+  // Only a *newly arrived* heartbeat is a usable clock sample. Re-reading an older
+  // one would look like a hugely delayed beat and drag the measurement off.
+  if (ms > lastPulseServerMs) {
+    lastPulseServerMs = ms;
+    lastPulseSeenAt = Date.now();
+    lastPulseBy = data.by || null;
+    if (fresh) { noteServerTime(ms); refreshAnchor(); }
+  }
+}
+
+// The dedicated heartbeat collection is unreachable (rules not deployed yet) — beat
+// inside the room document instead. Costlier, but the game keeps working.
+function pulseUnavailable() {
+  if (pulseMode === 'room') return;
+  pulseMode = 'room';
+  if (unsubPulse) { unsubPulse(); unsubPulse = null; }
+  console.warn('Next Up: pulses/ is not accessible — falling back to in-room heartbeat. '
+    + 'Deploy firestore.rules to restore the cheap path.');
+}
+
+function subscribePulse() {
+  if (!pulseRef || pulseMode !== 'doc') return;
+  if (unsubPulse) { unsubPulse(); unsubPulse = null; }
+  unsubPulse = onSnapshot(pulseRef, { includeMetadataChanges: true }, (snap) => {
+    if (snap.exists()) applyPulse(snap.data(), !snap.metadata.fromCache);
+  }, (err) => {
+    if (err?.code === 'permission-denied') pulseUnavailable();
+  });
 }
 
 function subscribeRoom() {
@@ -535,6 +620,7 @@ function resubscribe(force = false) {
   if (!force && Date.now() - lastResubAt < 4000) return; // don't thrash
   lastResubAt = Date.now();
   subscribeRoom();
+  subscribePulse();
 }
 
 // Rung 2 of the recovery ladder: bypass the stream entirely and read the room
@@ -547,6 +633,12 @@ async function pullFromServer(force = false) {
   try {
     const snap = await withTimeout(getDocFromServer(roomRef), 6000);
     if (snap.exists()) applyRoom(snap.data(), true);
+    // A phone with no clock reading yet cannot time the round at all, so chase the
+    // heartbeat too rather than wait for the next one to be broadcast.
+    if (!clockReady() && pulseRef && pulseMode === 'doc') {
+      const ps = await withTimeout(getDocFromServer(pulseRef), 6000);
+      if (ps.exists()) applyPulse(ps.data(), true);
+    }
   } catch { /* still wedged — the next rung handles it */ }
   finally { pulling = false; }
 }
@@ -558,39 +650,73 @@ async function hardReset() {
   resetting = true;
   try {
     if (unsub) { unsub(); unsub = null; }
+    if (unsubPulse) { unsubPulse(); unsubPulse = null; }
     await withTimeout(disableNetwork(db), 4000);
     await withTimeout(enableNetwork(db), 4000);
     subscribeRoom();
+    subscribePulse();
     await pullFromServer(true);
   } catch { /* try again on the next cycle */ }
   finally { setTimeout(() => { resetting = false; }, 8000); }
 }
 
-// Who writes the heartbeat: normally the host, but never the guesser — their phone is
-// face down and locked mid-round, where the browser freezes timers.
-function pulserId() {
-  if (!room) return null;
+// Heartbeat duty, in preference order: the host first, everyone else next, and the
+// guesser dead last — their phone is face down and locked mid-round, where browsers
+// freeze timers. Stable ordering matters; see shouldPulse.
+function pulseCandidates() {
+  if (!room?.players) return [];
+  const ids = Object.keys(room.players).sort();
   const guesser = room.round?.guesserId;
-  if (room.hostId && room.hostId !== guesser) return room.hostId;
-  return room.round?.scorerId || room.hostId || null;
+  const host = room.hostId;
+  const head = (host && host !== guesser && ids.includes(host)) ? [host] : [];
+  const tail = (guesser && ids.includes(guesser)) ? [guesser] : [];
+  const middle = ids.filter((id) => !head.includes(id) && !tail.includes(id));
+  return [...head, ...middle, ...tail];
+}
+
+// Exactly one phone should be beating at a time. The preferred candidate always does;
+// a backup steps in only after the beat has been missing for a while, and then KEEPS
+// it (it can see its own id in `by`). Without that stickiness the backups would each
+// beat once, fall silent, and the room would flap between bursts and dead air —
+// which every other phone would read as its own connection breaking.
+function shouldPulse() {
+  if (isTV || !room) return false;
+  const list = pulseCandidates();
+  const rank = list.indexOf(playerId);
+  if (rank < 0) return false;
+  if (rank === 0) return true;
+  if (lastPulseBy === playerId) return true;
+  const silence = Date.now() - lastPulseSeenAt;
+  const leaderRank = list.indexOf(lastPulseBy);
+  const leaderAlive = leaderRank >= 0 && leaderRank < rank && silence < TAKEOVER_MS;
+  return !leaderAlive && silence >= rank * TAKEOVER_MS;
 }
 
 async function writePulse(force = false) {
   if (!roomRef || isTV) return;
   if (!force && Date.now() - lastPulseWrite < PULSE_MS - 400) return;
   lastPulseWrite = Date.now();
-  try { await updateDoc(roomRef, { pulseAt: serverTimestamp() }); } catch { /* fine */ }
+  if (pulseMode === 'doc' && pulseRef) {
+    try {
+      await setDoc(pulseRef, {
+        at: serverTimestamp(), by: playerId, code: roomCode,
+        expiresAt: new Date(Date.now() + ROOM_TTL_MS), // reaped by the same TTL policy
+      });
+      return;
+    } catch (e) {
+      if (e?.code !== 'permission-denied') return; // transient — just beat again later
+      pulseUnavailable();
+    }
+  }
+  try {
+    await updateDoc(roomRef, { pulseAt: serverTimestamp(), pulseBy: playerId });
+  } catch { /* fine */ }
 }
 
 function healthCheck() {
   if (!roomRef) return;
 
-  if (!isTV) {
-    // Failsafe: if the designated pulser's phone died, anyone may take over rather
-    // than let the room go quiet — a quiet room looks broken to every other phone.
-    const mine = pulserId() === playerId;
-    if (mine || Date.now() - lastPulseSeenAt > 15000) writePulse();
-  }
+  if (shouldPulse()) writePulse();
 
   const stale = Date.now() - lastFreshAt;
   if (stale > STALE_RESET_MS) hardReset();
@@ -612,18 +738,22 @@ function healthCheck() {
 function enterRoom(code) {
   roomCode = code;
   roomRef = doc(db, 'rooms', code);
+  pulseRef = doc(db, 'pulses', code);
   if (!isTV) localStorage.setItem('nextup_room', code);
   seenReactionTs = -1;
   const now = Date.now();
   lastFreshAt = now;
   lastPulseSeenAt = now;
   lastPulseWrite = 0;
+  lastPulseServerMs = 0;
+  lastPulseBy = null;
   clockSamples = [];
   clockOffset = null;
   subscribeRoom();
+  subscribePulse();
   // One immediate heartbeat so this phone gets a clock reading right away instead of
-  // waiting on someone else's — the round can't be timed accurately until it has one.
-  writePulse(true);
+  // waiting on someone else's — the round cannot be timed accurately until it has one.
+  if (!isTV) writePulse(true);
   if (healthInterval) clearInterval(healthInterval);
   healthInterval = setInterval(healthCheck, HEALTH_MS);
 }
@@ -633,7 +763,9 @@ async function leaveRoom(removeSelf = true) {
   if (removeSelf && roomRef && room && !isTV) {
     try {
       if (isHost() && Object.keys(room.players || {}).length === 1) {
-        await deleteDoc(roomRef); // last one out closes the room
+        // last one out closes the room — and its heartbeat, so codes are freed
+        await deleteDoc(roomRef);
+        if (pulseRef) deleteDoc(pulseRef).catch(() => {});
       } else {
         const updates = { [`players.${playerId}`]: deleteField() };
         const remaining = Object.keys(room.players).filter((id) => id !== playerId);
@@ -672,11 +804,14 @@ async function leaveRoom(removeSelf = true) {
       }
     } catch { /* best effort */ }
   }
+  if (unsubPulse) { unsubPulse(); unsubPulse = null; }
   if (healthInterval) { clearInterval(healthInterval); healthInterval = null; }
   setConnBadge(false);
-  roomCode = null; roomRef = null; room = null; roundAnchor = null; pauseStartLocal = null;
+  roomCode = null; roomRef = null; pulseRef = null; room = null;
+  roundAnchor = null; pauseStartLocal = null;
   syncedAnchor = false; prevKey = null; lastRenderSig = null;
   clockSamples = []; clockOffset = null;
+  lastPulseServerMs = 0; lastPulseBy = null;
   if (isTV) { isTV = false; document.body.classList.remove('tv'); }
   localStorage.removeItem('nextup_room');
   stopTimer();
@@ -1128,9 +1263,10 @@ let lastRenderSig = null;
 function render() {
   if (!room) return;
 
-  // The heartbeat rewrites the room every few seconds. Redrawing the whole screen on
-  // each one would flicker and fight the user's typing, so ignore no-op updates.
-  const { pulseAt, ...meaningful } = room;
+  // In fallback mode the heartbeat rewrites the room every few seconds. Redrawing the
+  // whole screen on each one would flicker and fight the user's typing, so any update
+  // that changes nothing the player can see is skipped.
+  const { pulseAt, pulseBy, ...meaningful } = room;
   let sig = null;
   try { sig = JSON.stringify(meaningful); } catch { /* unstringifiable — always render */ }
   if (sig !== null && sig === lastRenderSig) { refreshAnchor(); return; }
@@ -1184,7 +1320,14 @@ function renderLobby() {
   const joinUrl = `${location.origin}${location.pathname}?join=${room.code}`;
   const qr = $('qr-img');
   const qrSrc = `https://api.qrserver.com/v1/create-qr-code/?size=170x170&margin=8&data=${encodeURIComponent(joinUrl)}`;
-  if (qr.dataset.src !== qrSrc) { qr.src = qrSrc; qr.dataset.src = qrSrc; }
+  if (qr.dataset.src !== qrSrc) {
+    qr.src = qrSrc;
+    qr.dataset.src = qrSrc;
+    // The QR comes from a third-party service — offline or if it ever goes away, hide
+    // the block rather than leave a broken image next to the room code.
+    qr.onerror = () => hide($('qr-wrap'));
+    qr.onload = () => show($('qr-wrap'));
+  }
 
   const ids = Object.keys(room.players || {}).sort(
     (a, b) => (room.players[a].joinedAt || 0) - (room.players[b].joinedAt || 0)
@@ -1392,8 +1535,10 @@ function renderUnmask(stateChanged) {
     show($('unmask-choices')); hide($('unmask-wait-msg'));
     const candidates = Object.keys(room.players)
       .filter((id) => id !== r.guesserId && id !== r.scorerId);
+    // esc() the id too: player ids are map keys written by other devices, so they are
+    // not automatically safe to drop into an attribute.
     $('unmask-choices').innerHTML = candidates.map((id) =>
-      `<button class="btn btn-secondary unmask-btn" data-id="${id}">${esc(nameOf(id))}</button>`
+      `<button class="btn btn-secondary unmask-btn" data-id="${esc(id)}">${esc(nameOf(id))}</button>`
     ).join('');
     for (const b of document.querySelectorAll('.unmask-btn')) {
       b.addEventListener('click', () => pickImposter(b.dataset.id));
@@ -2021,9 +2166,12 @@ if (joinParam && /^[A-Za-z]{4}$/.test(joinParam)) {
   else toast(`Enter your name, then tap Join for room ${joinParam.toUpperCase()}!`);
 } else if (savedRoom) {
   // auto-rejoin a room if we were in one (e.g. accidental refresh)
-  getDoc(doc(db, 'rooms', savedRoom)).then((snap) => {
-    if (snap.exists() && snap.data().players?.[playerId]) enterRoom(savedRoom);
-    else localStorage.removeItem('nextup_room');
+  withTimeout(getDoc(doc(db, 'rooms', savedRoom)), 8000).then((snap) => {
+    if (snap.exists() && !roomIsStale(snap.data()) && snap.data().players?.[playerId]) {
+      enterRoom(savedRoom);
+    } else {
+      localStorage.removeItem('nextup_room');
+    }
   }).catch(() => {});
 }
 

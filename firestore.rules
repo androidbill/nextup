@@ -3,12 +3,24 @@ service cloud.firestore {
   match /databases/{database}/documents {
     // Party game rooms — open access by design (no accounts, join by code).
     // Codes are unguessable-enough for a casual party game; rooms hold no personal data.
+    // Enable a TTL policy on the `expiresAt` field of this collection so abandoned
+    // rooms are reaped and the 928 four-letter codes never run out.
     match /rooms/{code} {
       allow read: if true;
       allow create: if code.size() == 4
                     && request.resource.data.keys().hasAll(['code', 'state', 'players'])
                     && request.resource.data.code == code;
       allow update: if true;
+      allow delete: if true;
+    }
+    // Connection heartbeat, one tiny document per room. Kept out of the room itself
+    // because Firestore re-sends a whole document to every listener on every change —
+    // beating inside the room would rebroadcast the entire game state every few
+    // seconds. Same TTL policy applies to `expiresAt` here.
+    match /pulses/{code} {
+      allow read: if true;
+      allow write: if code.size() == 4
+                   && request.resource.data.keys().hasOnly(['at', 'by', 'code', 'expiresAt']);
       allow delete: if true;
     }
     // Crew leaderboards — all-time score totals for named friend groups.
