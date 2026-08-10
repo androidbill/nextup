@@ -69,8 +69,22 @@ function buzz(pattern) {
 }
 
 // ---------------------------------------------------------------- sounds
+// Off unless the player turns them on. A party game gets opened on a table full of
+// phones — every one of them chirping through a round is noise, not atmosphere.
+// Haptics stay on: buzzing is silent and it is how you know it's your turn.
+function soundPref() { return localStorage.getItem('nextup_sound'); } // 'on' | 'off' | null
+function soundOn() { return soundPref() === 'on'; }
+
 let audioCtx = null;
+function unlockAudio() {
+  try {
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+  } catch { /* fine */ }
+}
+
 function beep(freq, dur = 0.12, vol = 0.25, type = 'square') {
+  if (!soundOn()) return;
   try {
     audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
     const o = audioCtx.createOscillator();
@@ -140,12 +154,9 @@ applyTheme(localStorage.getItem('nextup_theme') || 'midnight');
 
 // ---------------------------------------------------------------- announcer
 function announcerPref() { return localStorage.getItem('nextup_announcer'); } // 'on' | 'off' | null
-function announcerOn() {
-  const p = announcerPref();
-  if (p === 'on') return true;
-  if (p === 'off') return false;
-  return isHost() || isTV; // default: the host's phone (or the TV) does the talking
-}
+// Off by default, like the sound effects — a phone that starts talking unprompted is
+// the last thing you want. Turn it on for one phone (or the TV) to get a game show host.
+function announcerOn() { return announcerPref() === 'on'; }
 function announce(text) {
   if (!announcerOn()) return;
   try {
@@ -1997,13 +2008,10 @@ $('btn-avatar-close').addEventListener('click', () => hide($('avatar-modal')));
 $('name-input').value = localStorage.getItem('nextup_name') || '';
 $('version-label').textContent = `v${APP_VERSION}`;
 
-// iOS/Android only allow sound after a user gesture — unlock audio on first tap
-document.addEventListener('pointerdown', () => {
-  try {
-    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
-    if (audioCtx.state === 'suspended') audioCtx.resume();
-  } catch { /* fine */ }
-});
+// iOS/Android only allow sound after a user gesture — unlock audio on first tap.
+// Skipped entirely while sounds are off, so a silent phone never spins up an
+// audio context it will not use.
+document.addEventListener('pointerdown', () => { if (soundOn()) unlockAudio(); });
 
 // ---------------------------------------------------------------- menu / about / share / refresh
 async function fullRefresh() {
@@ -2048,6 +2056,7 @@ $('btn-menu').addEventListener('click', (e) => {
   (canPause ? show : hide)($('menu-pause'));
   if (canPause) $('menu-pause').textContent = room.round?.paused ? '▶ Resume Round' : '⏸ Pause Round';
   ((inRoom && room.settings?.crew) || localStorage.getItem('nextup_crew') ? show : hide)($('menu-crew'));
+  $('menu-sound').textContent = `🔊 Sounds: ${soundOn() ? 'On' : 'Off'}`;
   $('menu-announcer').textContent = `📣 Announcer: ${announcerOn() ? 'On' : 'Off'}`;
   $('menu-dropdown').classList.toggle('hidden');
 });
@@ -2063,6 +2072,17 @@ $('menu-crew').addEventListener('click', () => { hide($('menu-dropdown')); openC
 $('menu-pause').addEventListener('click', () => {
   hide($('menu-dropdown'));
   setPaused(!room?.round?.paused);
+});
+$('menu-sound').addEventListener('click', () => {
+  localStorage.setItem('nextup_sound', soundOn() ? 'off' : 'on');
+  $('menu-sound').textContent = `🔊 Sounds: ${soundOn() ? 'On' : 'Off'}`;
+  if (soundOn()) {
+    unlockAudio(); // this tap is the user gesture iOS requires
+    sndCorrect();  // confirm it actually works, right now
+    toast('Sounds on 🔊');
+  } else {
+    toast('Sounds off 🔇');
+  }
 });
 $('menu-announcer').addEventListener('click', () => {
   localStorage.setItem('nextup_announcer', announcerOn() ? 'off' : 'on');
