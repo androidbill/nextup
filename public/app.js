@@ -1,7 +1,8 @@
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js';
 import {
-  initializeFirestore, doc, getDoc, setDoc, updateDoc, onSnapshot,
-  increment, arrayUnion, deleteField, deleteDoc,
+  initializeFirestore, doc, getDoc, getDocFromServer, setDoc, updateDoc, onSnapshot,
+  increment, arrayUnion, deleteField, deleteDoc, serverTimestamp,
+  disableNetwork, enableNetwork,
 } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
 import { firebaseConfig } from './firebase-config.js';
 import { DECKS, TABOO } from './decks.js';
@@ -201,13 +202,21 @@ document.addEventListener('visibilitychange', () => {
 });
 
 // Whenever the app comes back to life (unlocked, foregrounded, restored, back online),
-// immediately re-establish the live room stream so we never sit on stale data.
+// re-establish the live stream AND force a read straight from the server. Re-attaching
+// a listener on its own is not enough: Firestore replays the *cached* document
+// instantly, so a phone that slept through two rounds would look healthy while
+// showing stale data. Only a server read proves what the room actually says now.
+function wakeUp() {
+  if (!roomRef) return;
+  resubscribe(true);
+  pullFromServer(true);
+}
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible') resubscribe();
+  if (document.visibilityState === 'visible') wakeUp();
 });
-window.addEventListener('online', () => resubscribe());
-window.addEventListener('pageshow', (e) => { if (e.persisted) resubscribe(); });
-window.addEventListener('focus', () => resubscribe());
+window.addEventListener('online', () => wakeUp());
+window.addEventListener('pageshow', () => wakeUp());
+window.addEventListener('focus', () => wakeUp());
 
 // ---------------------------------------------------------------- room state
 let roomCode = null;
@@ -217,13 +226,15 @@ let room = null;           // latest snapshot data
 let isTV = false;          // spectator big-screen mode: watches, never writes
 let timerInterval = null;
 let lastTickSecond = null;
-let prevState = null;
+let prevKey = null;
 let prevStreak = 0;
-// When THIS device saw the round start. All round timing is measured against this
-// local anchor — never against timestamps written by another phone, because phone
-// clocks can be minutes apart and that made rounds "flash through" on skewed devices.
+// Local time (this phone's clock) at which the current round began. Derived from the
+// round's SERVER start time via the measured clock offset, so every phone lands on the
+// same instant even though their own clocks disagree — and a phone that wakes up
+// mid-round joins at the correct remaining time instead of restarting the round.
 let roundAnchor = null;
-let pauseStartLocal = null; // when THIS device saw the pause begin
+let syncedAnchor = false;   // true when roundAnchor came from the shared server clock
+let pauseStartLocal = null; // unsynced fallback only: when THIS device saw the pause begin
 const COUNTDOWN_MS = 3500;
 let wordShownAt = null;    // scorer-local: when the current word appeared
 let seenReactionTs = -1;
@@ -327,7 +338,7 @@ function makeRound(guesserId, scorerId, words, imposterId = null) {
     : null;
   const round = {
     guesserId, scorerId, words, index: 0, results: [],
-    startsAt: null, endsAt: null, paused: false,
+    startsAt: null, endsAt: null, paused: false, pausedAt: null, synced: false,
     goldenWord: golden, streak: 0, maxStreak: 0, bonus: 0,
     imposterId: null, decoyWords: null, imposterGuessId: null,
   };
@@ -432,35 +443,170 @@ async function enterTVMode() {
   enterRoom(code);
 }
 
+// ---------------------------------------------------------------- clock sync
+// Phone clocks disagree — sometimes by minutes. Instead of every phone timing the
+// round from "whenever I happened to see it start" (which desynced any phone that
+// was asleep or slow to receive the update), each phone measures its own offset
+// from Firestore's server clock and all round timing is done in SERVER time.
+// The measurement is free: it rides along on the heartbeat the room already writes.
+let clockSamples = [];
+let clockOffset = null; // serverMs - localMs
+
+function noteServerTime(serverMs) {
+  // A heartbeat reaches us some unknown latency after the server stamped it, so
+  // every sample UNDER-estimates the offset. The largest recent sample is the one
+  // that travelled fastest, so it is the closest to the truth.
+  clockSamples.push(serverMs - Date.now());
+  if (clockSamples.length > 8) clockSamples.shift();
+  clockOffset = Math.max(...clockSamples);
+}
+function clockReady() { return clockOffset !== null; }
+function serverNow() { return Date.now() + (clockOffset || 0); }
+function toLocal(serverMs) { return serverMs - (clockOffset || 0); }
+
+// ---------------------------------------------------------------- liveness
 // Phones dim, lock, background the browser, or drop wifi mid-game — any of which can
-// silently kill the live Firestore stream and freeze that phone on a stale word.
-// These three pieces make every client notice and reconnect on its own.
-let lastSnapshotAt = 0;
+// silently wedge the live Firestore stream and freeze that phone on a stale round.
+// One device heartbeats the room every few seconds, which means every healthy phone
+// MUST receive a server-sent snapshot on that cadence. Going quiet is therefore proof
+// that this phone's stream is broken, and it repairs itself.
+// Heartbeat every ~4s, so a phone that has heard nothing for 11s has missed nearly
+// three in a row — that is a broken stream, not a quiet room.
+const PULSE_MS = 4000;
+const HEALTH_MS = 2000;
+const STALE_RESUB_MS = 11000;
+const STALE_PULL_MS = 17000;
+const STALE_RESET_MS = 26000;
+let lastFreshAt = 0;      // last snapshot that came from the SERVER (not the cache)
 let lastResubAt = 0;
+let lastPullAt = 0;
+let lastPulseWrite = 0;
+let lastPulseServerMs = 0;
+let lastPulseSeenAt = 0;
+let healthInterval = null;
+let pulling = false;
+let resetting = false;
+let nudgedAt = 0;
+let nudgeCount = 0;
+
+function setConnBadge(bad) {
+  const el = $('conn-badge');
+  if (el) (bad ? show : hide)(el);
+}
+
+// Take whatever a snapshot or a direct server read gave us and drive the app from it.
+function applyRoom(data, fresh) {
+  if (fresh) lastFreshAt = Date.now();
+  const pulseMs = typeof data.pulseAt?.toMillis === 'function' ? data.pulseAt.toMillis() : 0;
+  // Only a *newly arrived* heartbeat is a usable clock sample. Re-reading an old
+  // pulseAt off some other update would look like a hugely delayed one and pollute
+  // the measurement.
+  if (pulseMs > lastPulseServerMs) {
+    lastPulseServerMs = pulseMs;
+    lastPulseSeenAt = Date.now();
+    if (fresh) noteServerTime(pulseMs);
+  }
+  room = data;
+  render();
+}
 
 function subscribeRoom() {
   if (!roomRef) return;
   if (unsub) { unsub(); unsub = null; }
-  unsub = onSnapshot(roomRef, (snap) => {
-    lastSnapshotAt = Date.now();
+  // includeMetadataChanges lets us tell a real server delivery from a cache replay —
+  // without it, re-attaching a listener always looks "healthy" even when the
+  // underlying connection is dead, which is what let phones sit on stale rounds.
+  unsub = onSnapshot(roomRef, { includeMetadataChanges: true }, (snap) => {
     if (!snap.exists()) {
+      if (snap.metadata.fromCache) return; // offline cache miss, not a closed room
       toast('The room was closed.');
       leaveRoom(false);
       return;
     }
-    room = snap.data();
-    render();
+    applyRoom(snap.data(), !snap.metadata.fromCache);
   }, (err) => {
     console.error(err);
-    setTimeout(() => resubscribe(), 1500); // stream errored — quietly reconnect
+    setTimeout(() => resubscribe(true), 1500); // stream errored — quietly reconnect
   });
 }
 
-function resubscribe() {
+function resubscribe(force = false) {
   if (!roomRef) return;
-  if (Date.now() - lastResubAt < 4000) return; // don't thrash
+  if (!force && Date.now() - lastResubAt < 4000) return; // don't thrash
   lastResubAt = Date.now();
   subscribeRoom();
+}
+
+// Rung 2 of the recovery ladder: bypass the stream entirely and read the room
+// straight off the server.
+async function pullFromServer(force = false) {
+  if (!roomRef || pulling) return;
+  if (!force && Date.now() - lastPullAt < 5000) return;
+  lastPullAt = Date.now();
+  pulling = true;
+  try {
+    const snap = await withTimeout(getDocFromServer(roomRef), 6000);
+    if (snap.exists()) applyRoom(snap.data(), true);
+  } catch { /* still wedged — the next rung handles it */ }
+  finally { pulling = false; }
+}
+
+// Rung 3: tear the whole transport down and build it again. This is the one that
+// actually cures a jammed iOS Safari long-poll; re-attaching listeners does not.
+async function hardReset() {
+  if (!roomRef || resetting) return;
+  resetting = true;
+  try {
+    if (unsub) { unsub(); unsub = null; }
+    await withTimeout(disableNetwork(db), 4000);
+    await withTimeout(enableNetwork(db), 4000);
+    subscribeRoom();
+    await pullFromServer(true);
+  } catch { /* try again on the next cycle */ }
+  finally { setTimeout(() => { resetting = false; }, 8000); }
+}
+
+// Who writes the heartbeat: normally the host, but never the guesser — their phone is
+// face down and locked mid-round, where the browser freezes timers.
+function pulserId() {
+  if (!room) return null;
+  const guesser = room.round?.guesserId;
+  if (room.hostId && room.hostId !== guesser) return room.hostId;
+  return room.round?.scorerId || room.hostId || null;
+}
+
+async function writePulse(force = false) {
+  if (!roomRef || isTV) return;
+  if (!force && Date.now() - lastPulseWrite < PULSE_MS - 400) return;
+  lastPulseWrite = Date.now();
+  try { await updateDoc(roomRef, { pulseAt: serverTimestamp() }); } catch { /* fine */ }
+}
+
+function healthCheck() {
+  if (!roomRef) return;
+
+  if (!isTV) {
+    // Failsafe: if the designated pulser's phone died, anyone may take over rather
+    // than let the room go quiet — a quiet room looks broken to every other phone.
+    const mine = pulserId() === playerId;
+    if (mine || Date.now() - lastPulseSeenAt > 15000) writePulse();
+  }
+
+  const stale = Date.now() - lastFreshAt;
+  if (stale > STALE_RESET_MS) hardReset();
+  else if (stale > STALE_PULL_MS) pullFromServer();
+  else if (stale > STALE_RESUB_MS) resubscribe(true);
+  setConnBadge(stale > STALE_RESUB_MS);
+
+  // It's your turn and your phone has been sitting there — keep nudging until you tap
+  // Ready, but give up after ~40s so a phone left on the table doesn't buzz all night
+  // (by then the scorer already has the "skip the guesser" button).
+  if (room?.state === 'intro' && isGuesser() && !isTV
+      && nudgeCount < 8 && Date.now() - nudgedAt > 5000) {
+    nudgedAt = Date.now();
+    nudgeCount += 1;
+    buzz([70, 60, 70]);
+  }
 }
 
 function enterRoom(code) {
@@ -468,8 +614,18 @@ function enterRoom(code) {
   roomRef = doc(db, 'rooms', code);
   if (!isTV) localStorage.setItem('nextup_room', code);
   seenReactionTs = -1;
-  lastSnapshotAt = Date.now();
+  const now = Date.now();
+  lastFreshAt = now;
+  lastPulseSeenAt = now;
+  lastPulseWrite = 0;
+  clockSamples = [];
+  clockOffset = null;
   subscribeRoom();
+  // One immediate heartbeat so this phone gets a clock reading right away instead of
+  // waiting on someone else's — the round can't be timed accurately until it has one.
+  writePulse(true);
+  if (healthInterval) clearInterval(healthInterval);
+  healthInterval = setInterval(healthCheck, HEALTH_MS);
 }
 
 async function leaveRoom(removeSelf = true) {
@@ -516,7 +672,11 @@ async function leaveRoom(removeSelf = true) {
       }
     } catch { /* best effort */ }
   }
+  if (healthInterval) { clearInterval(healthInterval); healthInterval = null; }
+  setConnBadge(false);
   roomCode = null; roomRef = null; room = null; roundAnchor = null; pauseStartLocal = null;
+  syncedAnchor = false; prevKey = null; lastRenderSig = null;
+  clockSamples = []; clockOffset = null;
   if (isTV) { isTV = false; document.body.classList.remove('tv'); }
   localStorage.removeItem('nextup_room');
   stopTimer();
@@ -642,14 +802,18 @@ async function startGame() {
 
 async function guesserReady() {
   const secs = room.settings.roundSeconds || 60;
-  // startsAt/endsAt are informational only — clients time rounds off their own
-  // local anchor (see roundAnchor) so mismatched phone clocks can't break sync.
-  const startsAt = Date.now() + COUNTDOWN_MS;
+  // startsAt/endsAt are in SERVER time, so every phone converts them to its own clock
+  // and lands on the same instant. `synced` records whether this phone actually had a
+  // server clock reading — if it didn't, the numbers are just its own local clock and
+  // the other phones must not trust them.
+  const startsAt = serverNow() + COUNTDOWN_MS;
   try {
     await updateDoc(roomRef, {
       state: 'playing',
       'round.startsAt': startsAt,
       'round.endsAt': startsAt + secs * 1000,
+      'round.synced': clockReady(),
+      'round.pausedAt': null,
     });
   } catch (e) { console.error(e); toast('Something went wrong — try again.'); }
 }
@@ -767,7 +931,19 @@ async function skipUnmask() {
 async function setPaused(paused) {
   if (!isScorer() && !isHost()) return;
   if (!room || room.state !== 'playing') return;
-  try { await updateDoc(roomRef, { 'round.paused': paused }); } catch { /* fine */ }
+  const r = room.round || {};
+  const updates = { 'round.paused': paused };
+  if (paused) {
+    updates['round.pausedAt'] = serverNow();
+  } else if (r.pausedAt) {
+    // Resuming pushes the shared start time forward by however long we were paused,
+    // so every phone recovers the same remaining time — no per-device bookkeeping.
+    const held = Math.max(0, serverNow() - r.pausedAt);
+    updates['round.startsAt'] = (r.startsAt || serverNow()) + held;
+    updates['round.endsAt'] = (r.endsAt || serverNow()) + held;
+    updates['round.pausedAt'] = null;
+  }
+  try { await updateDoc(roomRef, updates); } catch { /* fine */ }
 }
 
 async function nextRound() {
@@ -859,7 +1035,7 @@ function startTimerLoop() {
 function tick() {
   if (!room || room.state !== 'playing' || !roundAnchor) { stopTimer(); return; }
 
-  // paused: freeze the clock; extend our local anchor by however long we sat
+  // paused: freeze the clock
   const pauseOverlay = $('pause-overlay');
   if (room.round?.paused) {
     if (!pauseStartLocal) pauseStartLocal = Date.now();
@@ -868,15 +1044,15 @@ function tick() {
     return;
   }
   if (pauseStartLocal) {
-    roundAnchor += Date.now() - pauseStartLocal;
+    // When the clocks are synced, resuming already moved the shared start time for
+    // everyone; only the unsynced fallback has to patch up its own anchor.
+    if (!syncedAnchor) roundAnchor += Date.now() - pauseStartLocal;
     pauseStartLocal = null;
   }
   hide(pauseOverlay);
 
-  // watchdog: if no room updates have arrived in a while mid-round, the stream is
-  // probably dead (dimmed screen, dropped wifi) — reconnect before we go stale
-  if (Date.now() - lastSnapshotAt > 8000) resubscribe();
-  // elapsed is local-clock minus local-clock: immune to clock differences between phones
+  // Connection health is watched continuously by healthCheck(), in every state —
+  // not just here, because the stream dies most often on the intro/summary screens.
   const elapsed = Date.now() - roundAnchor;
   const overlay = $('countdown-overlay');
 
@@ -925,9 +1101,45 @@ function tick() {
 }
 
 // ---------------------------------------------------------------- rendering
+// Recomputed on every render, so a phone that was asleep, offline or slow snaps to
+// the round the rest of the party is actually in instead of starting its own.
+function refreshAnchor() {
+  if (room?.state !== 'playing') { roundAnchor = null; syncedAnchor = false; return; }
+  const r = room.round || {};
+  if (r.startsAt && r.synced) {
+    // Hold the clock rather than guess. A phone that just woke up or reloaded has no
+    // server-clock reading yet, and its own clock can be minutes off — guessing would
+    // flash a wrong countdown, or instantly "time out" a round that just began. The
+    // heartbeat lands within a couple of seconds and the timer starts at the right spot.
+    roundAnchor = clockReady() ? toLocal(r.startsAt) - COUNTDOWN_MS : null;
+    syncedAnchor = true;
+  } else {
+    // No shared clock available at all: time it from when we saw it, as before.
+    if (roundAnchor == null || syncedAnchor) roundAnchor = Date.now();
+    syncedAnchor = false;
+  }
+  // tick() stops itself while the anchor is unknown, so it has to be restarted here
+  // once the clock arrives — nothing else is watching.
+  if (roundAnchor != null && !timerInterval) startTimerLoop();
+}
+
+let lastRenderSig = null;
+
 function render() {
   if (!room) return;
-  const stateChanged = room.state !== prevState;
+
+  // The heartbeat rewrites the room every few seconds. Redrawing the whole screen on
+  // each one would flicker and fight the user's typing, so ignore no-op updates.
+  const { pulseAt, ...meaningful } = room;
+  let sig = null;
+  try { sig = JSON.stringify(meaningful); } catch { /* unstringifiable — always render */ }
+  if (sig !== null && sig === lastRenderSig) { refreshAnchor(); return; }
+  lastRenderSig = sig;
+
+  // Keyed on the round as well as the state: a phone that missed a transition still
+  // sees "new round" when summary→intro→summary lands as a single update.
+  const key = `${room.state}:${room.roundNum || 0}`;
+  const stateChanged = key !== prevKey;
 
   if (stateChanged) {
     clearTimeout(overrideTimer);
@@ -935,10 +1147,9 @@ function render() {
     hide($('btn-skip-unmask'));
     prevStreak = 0;
     pauseStartLocal = null;
-    // this device just saw the round begin — start ITS clock now
-    if (room.state === 'playing') roundAnchor = Date.now();
-    else roundAnchor = null;
+    roundAnchor = null;
   }
+  refreshAnchor();
 
   switch (room.state) {
     case 'lobby': renderLobby(); break;
@@ -963,7 +1174,7 @@ function render() {
     // every device banks the used words so whoever hosts next won't repeat them
     if (room.state === 'summary' || room.state === 'gameover') rememberUsedWords(room.usedWords);
   }
-  prevState = room.state;
+  prevKey = `${room.state}:${room.roundNum || 0}`;
 }
 
 function renderLobby() {
@@ -1076,6 +1287,10 @@ function renderIntro(stateChanged) {
 
   if (stateChanged) {
     announce(`Round ${room.roundNum || 1}! ${plainName(room.round.guesserId)}, you're up! ${plainName(room.round.scorerId)} keeps score.`);
+    // It's your turn — make sure the phone in your pocket says so.
+    nudgedAt = Date.now();
+    nudgeCount = 0;
+    if (isGuesser() && !isTV) { buzz([90, 70, 90, 70, 160]); sndStart(); }
     // If the guesser vanished (phone died, walked off), let the scorer/host skip them
     clearTimeout(overrideTimer);
     overrideTimer = setTimeout(() => {

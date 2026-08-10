@@ -388,6 +388,19 @@ select option { background: var(--bg2); color: var(--text); }
   padding: 8px 18px; font-weight: 800; font-size: 15px; cursor: pointer;
 }
 
+/* ---------- Connection badge ---------- */
+/* Sits bottom-centre so it never covers the word card or the scoring buttons. */
+.conn-badge {
+  position: fixed; bottom: 10px; left: 50%; transform: translateX(-50%); z-index: 65;
+  padding: 6px 14px; border-radius: 999px;
+  font-size: 13px; font-weight: 700; white-space: nowrap;
+  background: rgba(0, 0, 0, .62); color: #ffd166;
+  border: 1px solid rgba(255, 209, 102, .45);
+  backdrop-filter: blur(4px);
+  animation: conn-pulse 1.4s ease-in-out infinite;
+}
+@keyframes conn-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .45; } }
+
 /* ---------- About ---------- */
 .about-card { align-items: center; text-align: center; min-width: 270px; }
 .about-icon { width: 96px; height: 96px; border-radius: 22px; box-shadow: 0 8px 24px rgba(0, 0, 0, .4); }
