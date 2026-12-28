@@ -10,15 +10,34 @@ advance to the next word. 60-second rounds, per-player scores, everyone gets a t
 ## Tech
 
 - Plain HTML/CSS/JS PWA (no build step) in `public/`
-- Firebase Firestore for real-time room sync, Firebase Hosting for the app
+- Firebase Firestore for real-time room sync; GitHub Pages serves the app (deploys on push to `main`)
 - Firebase project: `next-up-party-8317`
 
+| File | What it holds |
+| --- | --- |
+| `public/js/rules.js` | Game rules as pure functions (tested) |
+| `public/js/session.js` | Live room connection, shared clock, reconnects |
+| `public/js/store.js` | Firestore, or an offline stand-in for local testing |
+| `public/js/main.js`, `game.js` | Screens |
+| `public/js/art.js`, `fx.js`, `audio.js` | Mascots and icons, particles, synthesised sound |
+
+## Develop
+
+```
+npm test
+python -m http.server 5178
+```
+
+- `http://localhost:5178/public/index.html?local` plays against browser storage, not the live database.
+- `http://localhost:5178/tests/harness.html` shows four local players side by side.
+
 ## Deploy
+
+Push to `main`. To also update Firebase Hosting (`next-up-party-8317.web.app`):
 
 ```
 firebase deploy
 ```
 
 **Important:** bump `APP_VERSION` in `public/version.js` (format `YYYY.MM.DD.NN`) on every
-change, or installed PWAs will keep serving the old cached version. The landing page also
-fetches `version.js` fresh on load and shows a "new version available" refresh prompt.
+change, or installed PWAs will keep serving the old cached version.

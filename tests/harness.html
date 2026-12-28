@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Next Up local multiplayer harness</title>
+<!-- Serve the repo root and open /tests/harness.html: four players sharing a local, offline room store. ?n=2 changes the count. -->
+<style>body{margin:0;background:#222;display:flex;gap:8px;flex-wrap:wrap}iframe{width:375px;height:740px;border:0}</style>
+<body>
+<script>
+const n = Number(new URLSearchParams(location.search).get('n') || 4);
+for (let i = 1; i <= n; i++) {
+  const f = document.createElement('iframe');
+  f.id = 'p' + i;
+  f.src = `../public/index.html?local&p=p${i}`;
+  document.body.appendChild(f);
+}
+</script>

@@ -6,7 +6,18 @@ const CORE = [
   './',
   'index.html',
   'styles.css',
-  'app.js',
+  'js/main.js',
+  'js/game.js',
+  'js/rules.js',
+  'js/session.js',
+  'js/store.js',
+  'js/localdb.js',
+  'js/ui.js',
+  'js/art.js',
+  'js/audio.js',
+  'js/fx.js',
+  'js/profile.js',
+  'js/recap.js',
   'decks.js',
   'wordcodes.js',
   'version.js',
@@ -31,7 +42,16 @@ self.addEventListener('activate', (e) => {
 // Network-first for same-origin (always fresh when online), cache fallback for offline.
 self.addEventListener('fetch', (e) => {
   const url = new URL(e.request.url);
-  if (e.request.method !== 'GET' || url.origin !== self.location.origin) return;
+  if (e.request.method !== 'GET') return;
+  if (url.hostname === 'fonts.googleapis.com' || url.hostname === 'fonts.gstatic.com') {
+    e.respondWith(caches.match(e.request).then((hit) => hit || fetch(e.request).then((res) => {
+      const copy = res.clone();
+      caches.open(CACHE).then((c) => c.put(e.request, copy));
+      return res;
+    })));
+    return;
+  }
+  if (url.origin !== self.location.origin) return;
   e.respondWith(
     // cache: 'no-cache' forces revalidation with the server so the browser's
     // HTTP cache can never serve a stale app after a deploy

@@ -2,389 +2,94 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-  <meta name="theme-color" content="#1a1033">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <meta name="theme-color" content="#0d0824">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <title>Next Up</title>
-  <meta name="description" content="The shout-it-out party guessing game. One phone face down, everyone else shouts clues. No accounts — just share a 4-letter room code.">
+  <meta name="description" content="The shout-it-out party game. One phone face down, everyone else shouts clues. No accounts: just share a 4-letter room code.">
   <meta property="og:type" content="website">
   <meta property="og:title" content="Next Up — the shout-it-out party game">
   <meta property="og:description" content="One phone face down, everyone else shouts clues. Join with a 4-letter room code.">
-  <meta property="og:image" content="icons/icon-512.png">
-  <meta name="twitter:card" content="summary_large_image">
+  <meta property="og:image" content="https://androidbill.github.io/nextup/icons/icon-512.png">
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" href="icons/icon-192.png">
   <link rel="apple-touch-icon" href="icons/icon-192.png">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Lilita+One&family=Nunito:wght@600;700;800;900&display=swap">
   <link rel="stylesheet" href="styles.css">
 </head>
-<body>
+<body data-screen="home">
+  <canvas id="stage" aria-hidden="true"></canvas>
+  <div id="flash" aria-hidden="true"></div>
 
-  <!-- ============ UPDATE BANNER ============ -->
-  <div id="update-banner" class="update-banner hidden">
-    <span>🆕 A new version is available!</span>
-    <button id="btn-update">Refresh</button>
-  </div>
+  <nav class="topbar">
+    <div id="room-pill" class="pill" hidden></div>
+    <span class="grow"></span>
+    <button id="install-btn" class="pill" data-act="install" hidden>Install app</button>
+    <button id="sound-btn" class="icon-btn" data-act="quickSound" aria-label="Sound"></button>
+    <button class="icon-btn" data-act="menu" data-icon="menu" aria-label="Menu"></button>
+  </nav>
 
-  <!-- ============ CONNECTION BADGE ============ -->
-  <div id="conn-badge" class="conn-badge hidden">📡 Reconnecting…</div>
+  <main>
+    <section id="screen-home" class="screen">
+      <header class="brand">
+        <div class="cast" id="cast"></div>
+        <h1 class="logo" aria-label="Next Up"><span data-text="NEXT">NEXT</span><span data-text="UP!">UP!</span></h1>
+        <p class="tagline">The shout-it-out party game</p>
+      </header>
 
-  <!-- ============ TOP-RIGHT MENU ============ -->
-  <div id="menu-wrap" class="menu-wrap">
-    <button id="btn-menu" aria-label="Menu">⋮</button>
-    <div id="menu-dropdown" class="menu-dropdown hidden">
-      <button id="menu-refresh">🔄 Refresh</button>
-      <button id="menu-share">📤 Share</button>
-      <button id="menu-pause" class="hidden">⏸ Pause Round</button>
-      <button id="menu-themes">🎨 Themes</button>
-      <button id="menu-stats">🏅 My Stats</button>
-      <button id="menu-crew" class="hidden">📈 Crew Board</button>
-      <button id="menu-sound">🔊 Sounds</button>
-      <button id="menu-announcer">📣 Announcer</button>
-      <button id="menu-restart" class="hidden">🔁 Restart Game</button>
-      <button id="menu-endgame" class="hidden">🛑 End Game</button>
-      <button id="menu-leave" class="hidden">🚪 Leave Room</button>
-      <button id="menu-about">ℹ️ About</button>
-    </div>
-  </div>
-
-  <!-- ============ ABOUT ============ -->
-  <div id="about-modal" class="modal hidden">
-    <div class="modal-card about-card">
-      <img src="icons/icon-192.png" alt="Next Up icon" class="about-icon">
-      <h2>Next Up</h2>
-      <p class="about-version" id="about-version"></p>
-      <p class="about-credit">Created by Bill Parsons</p>
-      <button id="btn-about-close" class="btn btn-primary">Close</button>
-    </div>
-  </div>
-
-  <!-- ============ THEMES ============ -->
-  <div id="theme-modal" class="modal hidden">
-    <div class="modal-card">
-      <h2>🎨 Theme Packs</h2>
-      <p class="hint">Pick a vibe for this phone</p>
-      <div id="theme-grid" class="theme-grid"></div>
-      <button id="btn-theme-close" class="btn btn-primary">Done</button>
-    </div>
-  </div>
-
-  <!-- ============ AVATAR PICKER ============ -->
-  <div id="avatar-modal" class="modal hidden">
-    <div class="modal-card">
-      <h2>Pick your avatar</h2>
-      <div id="avatar-picker" class="avatar-picker scrollable"></div>
-      <button id="btn-avatar-close" class="btn btn-primary">Done</button>
-    </div>
-  </div>
-
-  <!-- ============ STATS ============ -->
-  <div id="stats-modal" class="modal hidden">
-    <div class="modal-card">
-      <h2>🏅 My Stats</h2>
-      <ul id="stats-list" class="stats-list"></ul>
-      <h3 class="card-title">Badges</h3>
-      <div id="badges-grid" class="badges-grid"></div>
-      <button id="btn-stats-close" class="btn btn-primary">Close</button>
-    </div>
-  </div>
-
-  <!-- ============ CREW BOARD ============ -->
-  <div id="crew-modal" class="modal hidden">
-    <div class="modal-card">
-      <h2 id="crew-title">📈 Crew Board</h2>
-      <p class="hint">All-time totals across game nights</p>
-      <ul id="crew-list" class="score-list"></ul>
-      <button id="btn-crew-close" class="btn btn-primary">Close</button>
-    </div>
-  </div>
-
-  <!-- ============ HOME ============ -->
-  <section id="screen-home" class="screen">
-    <div class="logo-wrap">
-      <div class="logo-mark">⏭</div>
-      <h1 class="logo">NEXT&nbsp;UP</h1>
-      <p class="tagline">The shout-it-out party game</p>
-    </div>
-
-    <div class="card">
-      <label class="field-label" for="name-input">Your name &amp; avatar</label>
-      <div class="name-row">
-        <button id="avatar-btn" class="avatar-current" aria-label="Change avatar">🦊</button>
-        <input id="name-input" type="text" maxlength="14" placeholder="e.g. Bill" autocomplete="off">
-      </div>
-
-      <button id="btn-create" class="btn btn-primary">🎉 Create a Room</button>
-
-      <div class="divider"><span>or join a room</span></div>
-
-      <div class="join-row">
-        <input id="code-input" type="text" maxlength="4" placeholder="CODE" autocomplete="off" autocapitalize="characters">
-        <button id="btn-join" class="btn btn-secondary">Join</button>
-      </div>
-      <button id="btn-tv" class="link-btn">📺 TV Mode — big-screen scoreboard for this room code</button>
-    </div>
-
-    <button id="btn-howto" class="link-btn">How to play</button>
-    <div class="version" id="version-label"></div>
-  </section>
-
-  <!-- ============ HOW TO PLAY ============ -->
-  <div id="howto-modal" class="modal hidden">
-    <div class="modal-card">
-      <h2>How to Play 🎤</h2>
-      <ol class="howto-list">
-        <li>Everyone joins the room on their own phone (2+ players).</li>
-        <li>Each round, the game randomly picks a <b>Guesser</b> and a <b>Scorekeeper</b>.</li>
-        <li>The Guesser puts their phone <b>face down</b> — everyone else sees the secret word.</li>
-        <li>Shout clues! (Don't say the word or spell it!)</li>
-        <li>The Scorekeeper taps <b>✓ Got it</b> or <b>✗ Skip</b> and the next word appears.</li>
-        <li>Watch for ✨<b>golden words</b> (double points!) and 🔥<b>streaks</b> (3 in a row = bonus!).</li>
-        <li><b>Teams:</b> only the Guesser's teammates shout — the other team stays quiet!</li>
-        <li><b>Escalation:</b> the same 30 words in 3 phases — describe, one word, act it out!</li>
-        <li><b>Imposter:</b> one clue-giver secretly sees a decoy word. Guesser unmasks them after the round for bonus points!</li>
-        <li><b>Taboo:</b> each word lists 3 forbidden clue words — the Scorekeeper buzzes violations!</li>
-        <li><b>📺 TV Mode:</b> open the room on a TV browser for a big shared scoreboard (never shows the word).</li>
-      </ol>
-      <button id="btn-howto-close" class="btn btn-primary">Got it!</button>
-    </div>
-  </div>
-
-  <!-- ============ LOBBY ============ -->
-  <section id="screen-lobby" class="screen hidden">
-    <p class="room-label">ROOM CODE</p>
-    <div class="room-code" id="lobby-code">----</div>
-    <p class="hint">Friends join at <b id="lobby-url"></b></p>
-
-    <div class="qr-wrap" id="qr-wrap">
-      <img id="qr-img" class="qr-img" alt="Scan to join" referrerpolicy="no-referrer" loading="lazy">
-      <p class="hint">📱 Scan to join instantly</p>
-    </div>
-
-    <div class="card">
-      <h3 class="card-title">Players <span id="lobby-count"></span></h3>
-      <ul id="lobby-players" class="player-list"></ul>
-    </div>
-
-    <div class="card" id="lobby-settings">
-      <h3 class="card-title">Game Settings</h3>
-      <label class="field-label" for="mode-select">Game mode</label>
-      <select id="mode-select">
-        <option value="classic" selected>🎯 Classic — everyone for themselves</option>
-        <option value="teams">🔴🔵 Teams — auto-split, team scores (4+ players)</option>
-        <option value="escalation">🎭 Escalation — 3 phases, same words</option>
-        <option value="imposter">🕵️ Imposter — one clue-giver sees a decoy (4+ players)</option>
-        <option value="taboo">🚫 Taboo — forbidden clue words, buzz violations</option>
-      </select>
-      <div id="teamnames-block" class="hidden">
-        <label class="field-label">Team names</label>
-        <div class="join-row">
-          <input id="teamname-red" type="text" maxlength="16" placeholder="🔴 Red Team">
-          <input id="teamname-blue" type="text" maxlength="16" placeholder="🔵 Blue Team">
+      <div class="panel">
+        <div class="identity">
+          <button class="avatar-btn" data-act="pickAvatar" aria-label="Choose your player"><span id="me-avatar"></span><i>edit</i></button>
+          <input id="name-input" maxlength="14" placeholder="Your name" autocomplete="off" aria-label="Your name">
+        </div>
+        <button class="btn btn-gold btn-xl glow" data-act="create"><span data-icon="play"></span> Host a game</button>
+        <div class="divider">or join your friends</div>
+        <div class="join">
+          <label class="code-entry">
+            <input id="code-input" maxlength="4" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-label="Room code">
+            <span id="code-tiles" aria-hidden="true"></span>
+          </label>
+          <button class="btn btn-blue" data-act="join">Join</button>
         </div>
       </div>
-      <div id="deck-block">
-        <label class="field-label" for="deck-select">Category</label>
-        <select id="deck-select"></select>
+
+      <div class="home-links">
+        <button data-act="howTo"><span data-icon="target"></span>How to play</button>
+        <button data-act="stats"><span data-icon="trophy"></span>Trophies</button>
+        <button data-act="tv"><span data-icon="tv"></span>TV mode</button>
       </div>
-      <div id="custom-deck-block" class="custom-deck-block hidden">
-        <textarea id="custom-words" rows="4" placeholder="Type your own words — one per line or separated by commas. Inside jokes encouraged! (10 minimum)"></textarea>
-        <p class="hint" id="custom-count">0 words</p>
+    </section>
+
+    <section id="screen-lobby" class="screen">
+      <p class="eyebrow">Room code</p>
+      <div id="lobby-code" class="big-code"></div>
+      <div class="invite">
+        <div class="qr" hidden><img id="qr" alt="Scan to join" referrerpolicy="no-referrer"></div>
+        <button class="btn btn-ghost" data-act="share"><span data-icon="share"></span> Invite friends</button>
       </div>
-      <label class="field-label" for="time-select">Round length</label>
-      <select id="time-select">
-        <option value="45">45 seconds</option>
-        <option value="60" selected>60 seconds</option>
-        <option value="90">90 seconds</option>
-      </select>
-      <div id="target-block">
-        <label class="field-label" for="target-select">Play to</label>
-        <select id="target-select">
-          <option value="0" selected>No limit — play until you stop</option>
-          <option value="10">First to 10 points</option>
-          <option value="15">First to 15 points</option>
-          <option value="25">First to 25 points</option>
-        </select>
-      </div>
-      <label class="field-label" for="penalty-select">Skips</label>
-      <select id="penalty-select">
-        <option value="0" selected>Free — no penalty</option>
-        <option value="1">Hard mode — skip costs 1 point</option>
-      </select>
-      <label class="field-label" for="crew-input">Crew name (optional — saves scores to an all-time leaderboard)</label>
-      <input id="crew-input" type="text" maxlength="24" placeholder="e.g. Game Night Crew" autocomplete="off">
-    </div>
-    <div class="card hidden" id="lobby-settings-view">
-      <p class="settings-summary" id="settings-summary"></p>
-    </div>
+      <h3>In the room <b id="lobby-count" class="count"></b></h3>
+      <ul id="lobby-players" class="players"></ul>
+      <div id="lobby-settings" class="panel"></div>
+      <div id="lobby-footer" class="footer sticky"></div>
+    </section>
 
-    <button id="btn-start" class="btn btn-primary hidden">🚀 Start Game</button>
-    <p id="lobby-wait-msg" class="hint hidden">Waiting for the host to start…</p>
-    <button id="btn-leave-lobby" class="link-btn">Leave room</button>
-  </section>
+    <section id="screen-intro" class="screen"></section>
+    <section id="screen-play" class="screen"></section>
+    <section id="screen-unmask" class="screen"></section>
+    <section id="screen-summary" class="screen"></section>
+    <section id="screen-over" class="screen"></section>
+  </main>
 
-  <!-- ============ ROUND INTRO ============ -->
-  <section id="screen-intro" class="screen hidden">
-    <p class="round-label" id="intro-round">ROUND 1</p>
-    <div id="intro-phase" class="phase-banner hidden"></div>
-    <div class="card intro-card">
-      <div class="intro-role">
-        <span class="intro-emoji">🎤</span>
-        <div>
-          <p class="intro-who" id="intro-guesser">?</p>
-          <p class="intro-what" id="intro-guesser-sub">is guessing!</p>
-        </div>
-      </div>
-      <div class="intro-role">
-        <span class="intro-emoji">📋</span>
-        <div>
-          <p class="intro-who" id="intro-scorer">?</p>
-          <p class="intro-what">keeps score</p>
-        </div>
-      </div>
-    </div>
-    <p id="intro-team-hint" class="team-hint hidden"></p>
-    <p id="intro-mode-hint" class="hint hidden"></p>
+  <div id="overlay" class="overlay"></div>
+  <div id="sheet" class="sheet"></div>
+  <div id="conn" class="conn" hidden>Reconnecting…</div>
+  <div id="update" class="update" hidden><span>A new version is ready</span><button data-act="refresh">Update</button></div>
+  <div id="toast" role="status"></div>
 
-    <div id="intro-guesser-panel" class="hidden">
-      <p class="big-instruction">You're up! Tap the button, then put your phone <b>FACE DOWN</b> and listen for clues!</p>
-      <button id="btn-ready" class="btn btn-primary btn-huge">👇 I'm Ready — Phone Down!</button>
-    </div>
-    <p id="intro-wait-msg" class="hint hidden">Waiting for the guesser to put their phone down…</p>
-    <button id="btn-skip-guesser" class="link-btn hidden">😴 Guesser missing? Skip to the next player</button>
-  </section>
-
-  <!-- ============ PLAYING ============ -->
-  <section id="screen-play" class="screen hidden">
-    <!-- countdown overlay -->
-    <div id="countdown-overlay" class="countdown-overlay hidden"><span id="countdown-num">3</span></div>
-
-    <!-- pause overlay -->
-    <div id="pause-overlay" class="countdown-overlay hidden">
-      <div class="pause-inner">
-        <span class="pause-emoji">⏸</span>
-        <p>PAUSED</p>
-        <button id="btn-resume" class="btn btn-primary hidden">▶ Resume</button>
-      </div>
-    </div>
-
-    <!-- guesser's face-down view -->
-    <div id="play-guesser" class="facedown hidden">
-      <div class="facedown-inner">
-        <span class="facedown-emoji">🙈</span>
-        <p>PHONE DOWN!</p>
-        <p class="facedown-sub">Listen and guess out loud!</p>
-      </div>
-    </div>
-
-    <!-- everyone else's view -->
-    <div id="play-clue" class="hidden">
-      <div class="timebar-track"><div id="timebar" class="timebar"></div></div>
-      <div class="play-top">
-        <span id="play-timer" class="play-timer">60</span>
-        <button id="btn-pause" class="pause-btn hidden">⏸</button>
-        <span id="play-tally" class="play-tally"></span>
-      </div>
-      <div id="play-phase" class="phase-pill hidden"></div>
-      <div id="imposter-banner" class="imposter-banner hidden">🤫 YOU'RE THE IMPOSTER — you see a decoy word. Blend in!</div>
-      <div class="word-card" id="word-card">
-        <p class="word-deck" id="word-deck"></p>
-        <p class="word" id="word-text">…</p>
-        <p id="taboo-list" class="taboo-list hidden"></p>
-        <p id="golden-tag" class="golden-tag hidden">✨ GOLDEN WORD — DOUBLE POINTS! ✨</p>
-      </div>
-      <p class="hint" id="clue-hint">Shout clues — don't say the word!</p>
-
-      <div id="scorer-buttons" class="scorer-buttons hidden">
-        <button id="btn-wrong" class="btn-score btn-wrong">✗<span>SKIP</span></button>
-        <button id="btn-buzz" class="btn-score btn-buzz hidden">🔔<span>BUZZ</span></button>
-        <button id="btn-correct" class="btn-score btn-correct">✓<span>GOT IT</span></button>
-      </div>
-
-      <div id="reaction-bar" class="reaction-bar hidden">
-        <button class="reaction-btn" data-emoji="😂">😂</button>
-        <button class="reaction-btn" data-emoji="🔥">🔥</button>
-        <button class="reaction-btn" data-emoji="😱">😱</button>
-        <button class="reaction-btn" data-emoji="👏">👏</button>
-      </div>
-    </div>
-  </section>
-
-  <!-- ============ UNMASK (imposter mode) ============ -->
-  <section id="screen-unmask" class="screen hidden">
-    <p class="round-label">🕵️ WHO WAS THE IMPOSTER?</p>
-    <p class="hint" id="unmask-sub"></p>
-    <div id="unmask-choices" class="unmask-choices hidden"></div>
-    <p id="unmask-wait-msg" class="hint hidden"></p>
-    <button id="btn-skip-unmask" class="link-btn hidden">Guesser missing? Skip (imposter escapes)</button>
-  </section>
-
-  <!-- ============ ROUND SUMMARY ============ -->
-  <section id="screen-summary" class="screen hidden">
-    <p class="round-label" id="summary-round">ROUND OVER</p>
-    <div class="summary-score-line" id="summary-headline"></div>
-    <p id="summary-imposter-line" class="team-hint hidden"></p>
-    <p id="summary-esc-line" class="hint hidden"></p>
-    <div id="summary-team-line" class="team-score-line hidden"></div>
-
-    <div class="card">
-      <h3 class="card-title">This round's words</h3>
-      <ul id="summary-words" class="word-results"></ul>
-    </div>
-
-    <div class="card">
-      <h3 class="card-title">Scoreboard</h3>
-      <ul id="summary-scores" class="score-list"></ul>
-    </div>
-
-    <div id="summary-scorer-panel" class="hidden">
-      <button id="btn-next-round" class="btn btn-primary">⏭ Next Round</button>
-      <button id="btn-end-game" class="btn btn-danger-outline">End Game</button>
-    </div>
-    <p id="summary-wait-msg" class="hint hidden"></p>
-  </section>
-
-  <!-- ============ GAME OVER ============ -->
-  <section id="screen-gameover" class="screen hidden">
-    <h1 class="gameover-title">🏆 Final Scores</h1>
-    <div id="gameover-headline" class="summary-score-line"></div>
-    <div id="gameover-team-line" class="team-score-line hidden"></div>
-    <div class="card">
-      <ul id="final-scores" class="score-list final"></ul>
-    </div>
-    <div class="card" id="awards-card">
-      <h3 class="card-title">🎖 Awards</h3>
-      <ul id="awards" class="awards-list"></ul>
-    </div>
-    <button id="btn-recap" class="btn btn-secondary">📸 Share Recap Card</button>
-    <button id="btn-play-again" class="btn btn-primary hidden">🔁 Play Again</button>
-    <p id="gameover-wait-msg" class="hint hidden">The host can start a new game…</p>
-    <button id="btn-leave-game" class="link-btn">Leave room</button>
-  </section>
-
-  <!-- ============ INSTALL ============ -->
-  <div id="install-banner" class="install-banner hidden">
-    <span>📲 Install <b>Next Up</b> — plays best as an app!</span>
-    <button id="btn-install">Install</button>
-    <button id="btn-install-dismiss" aria-label="Dismiss">✕</button>
-  </div>
-
-  <div id="ios-install-modal" class="modal hidden">
-    <div class="modal-card">
-      <h2>📲 Install Next Up</h2>
-      <p class="hint" style="text-align:left">iPhones don't allow one-tap install, but it only takes a second:</p>
-      <ol class="howto-list">
-        <li>Tap the <b>Share</b> button (the square with the ⬆️ arrow) at the bottom of Safari</li>
-        <li>Scroll down and tap <b>Add to Home Screen</b></li>
-        <li>Tap <b>Add</b> — Next Up is now on your home screen! 🎉</li>
-      </ol>
-      <button id="btn-ios-close" class="btn btn-primary">Got it!</button>
-    </div>
-  </div>
-
-  <div id="toast" class="toast hidden"></div>
-
-  <script type="module" src="app.js"></script>
+  <noscript>Next Up needs JavaScript.</noscript>
+  <script type="module" src="js/main.js"></script>
 </body>
 </html>
