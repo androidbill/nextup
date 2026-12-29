@@ -10,6 +10,7 @@ import { createStore, profileKey, withTimeout } from './store.js';
 import { createSession, playerIdentity, roomIsStale, ROOM_TTL_MS } from './session.js';
 import { $, esc, html, on, toast, openSheet, closeSheet, confirmSheet } from './ui.js';
 import { createGameScreens } from './game.js';
+import { startAutoUpdate, reloadFresh } from './update.js';
 import { THEMES, applyTheme, loadStats, BADGES } from './profile.js';
 
 const pref = {
@@ -474,15 +475,6 @@ function menu() {
     <p class="dim center">Next Up v${APP_VERSION} · Created by Bill Parsons</p>`);
 }
 
-async function fullRefresh() {
-  try {
-    if ('caches' in window) await Promise.all((await caches.keys()).map((k) => caches.delete(k)));
-    const regs = await navigator.serviceWorker?.getRegistrations();
-    await Promise.all((regs || []).map((r) => r.unregister()));
-  } catch { /* reload anyway */ }
-  location.reload();
-}
-
 // ------------------------------------------------------------ install
 let installEvent = null;
 const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
@@ -508,7 +500,7 @@ async function install() {
 on({
   create: createRoom, join: joinRoom, tv: watchRoom, share, menu, howTo, install,
   pickAvatar, avatar: chooseAvatar, pickDeck, editWords, saveWords, moreSettings, saveOptions,
-  settings: settingsSheet, stats: statsSheet, crew: crewSheet, refresh: fullRefresh,
+  settings: settingsSheet, stats: statsSheet, crew: crewSheet, refresh: reloadFresh,
   setting: (el) => setting(el.dataset.key, el.dataset.value),
   deck: (el) => {
     setting('deck', el.dataset.value);
@@ -548,18 +540,11 @@ syncInstall();
 show('home');
 
 // ------------------------------------------------------------ updates and offline
-let lastCheck = 0;
-async function checkForUpdate() {
-  if (Date.now() - lastCheck < 600000) return;
-  lastCheck = Date.now();
-  try {
-    const res = await fetch(`version.js?nocache=${lastCheck}`, { cache: 'no-store' });
-    const m = res.ok && (await res.text()).match(/APP_VERSION\s*=\s*'([^']+)'/);
-    if (m && m[1] !== APP_VERSION) $('#update').hidden = false;
-  } catch { /* offline */ }
-}
-checkForUpdate();
-document.addEventListener('visibilitychange', () => { if (!document.hidden) checkForUpdate(); });
+startAutoUpdate({
+  // A TV screen isn't a saved player, so remember which room to go back to watching.
+  beforeReload: () => { if (session?.spectator) sessionStorage.setItem('nextup_tv', session.code); },
+  onStuck: () => { $('#update').hidden = false; },
+});
 if ('serviceWorker' in navigator) navigator.serviceWorker.register(`sw.js?v=${APP_VERSION}`).catch(() => {});
 
 // ?join=CODE links, or rejoin after an accidental refresh.
@@ -572,6 +557,14 @@ if (joinParam && /^[a-z]{4}$/i.test(joinParam)) {
   codeTiles();
   if (myName()) joinRoom();
   else toast(`Add your name, then tap Join for room ${joinParam.toUpperCase()}`);
+} else if (sessionStorage.getItem('nextup_tv')) {
+  const code = sessionStorage.getItem('nextup_tv');
+  sessionStorage.removeItem('nextup_tv');
+  ensureStore().then((s) => {
+    if (!s || screen !== 'home') return;
+    document.body.classList.add('tv');
+    enter(code, true);
+  });
 } else if (pref.get('nextup_room')) {
   const code = pref.get('nextup_room');
   ensureStore().then(async (s) => {

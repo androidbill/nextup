@@ -7,6 +7,7 @@ const CORE = [
   'index.html',
   'styles.css',
   'js/main.js',
+  'js/update.js',
   'js/game.js',
   'js/rules.js',
   'js/session.js',
@@ -51,7 +52,7 @@ self.addEventListener('fetch', (e) => {
     })));
     return;
   }
-  if (url.origin !== self.location.origin) return;
+  if (url.origin !== self.location.origin || url.searchParams.has('nocache')) return;
   e.respondWith(
     // cache: 'no-cache' forces revalidation with the server so the browser's
     // HTTP cache can never serve a stale app after a deploy

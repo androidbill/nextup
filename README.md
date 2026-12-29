@@ -41,4 +41,4 @@ firebase deploy --only firestore:rules
 ```
 
 **Important:** bump `APP_VERSION` in `public/version.js` (format `YYYY.MM.DD.NN`) on every
-change, or installed PWAs will keep serving the old cached version.
+change. Open apps compare it and update themselves between rounds.
