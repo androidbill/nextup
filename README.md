@@ -33,10 +33,11 @@ python -m http.server 5178
 
 ## Deploy
 
-Push to `main`. To also update Firebase Hosting (`next-up-party-8317.web.app`):
+Push to `main`. Firebase Hosting is turned off; Firebase is only used for the room database.
+If `firestore.rules` changes, publish it separately:
 
 ```
-firebase deploy
+firebase deploy --only firestore:rules
 ```
 
 **Important:** bump `APP_VERSION` in `public/version.js` (format `YYYY.MM.DD.NN`) on every
